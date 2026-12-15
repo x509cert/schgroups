@@ -93,7 +93,8 @@ class GroupPolicy {
 public:
     GroupPolicy() = default;
 
-    // Both restriction modes require a base list and names. Disable rejects any unmatched name.
+    // Both restriction modes require a base list, names and at least one remaining group.
+    // Disable rejects any unmatched name.
     // EnableOnly skips unmatched names with a warning and rejects an empty intersection.
     [[nodiscard]] static GroupPolicy Build(const std::vector<std::wstring>& baseGroups, Mode mode,
                                            const std::vector<std::wstring>& names,

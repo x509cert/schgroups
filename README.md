@@ -8,6 +8,30 @@ A Schannel TLS 1.3 server that can listen on one or more ports. On startup it:
 
 The OS configuration is never changed.
 
+## Standalone C policy-only example
+
+`examples\mlkem-policy` is self-contained: copy the directory and build with Visual Studio
+or Build Tools (x64 C++ tools and a Windows SDK). `GetGroupsFromConfig()` returns
+hard-coded defaults; `GetGroupsToDisableFromConfig()` returns the groups to remove.
+Both lists use Schannel restriction identifiers directly (`ECDH_P384`, for example,
+not the `NistP384` name returned by PowerShell's `Get-TlsEccCurve`).
+Only MLKEM groups remain in the mock configuration. The sample builds a disable list,
+not an allowlist: it cannot exclude additional groups present on the actual OS or
+guarantee which group a live handshake will negotiate. The SAL-annotated C code prepares
+TLS 1.3 `TLS_PARAMETERS` and `SCH_CREDENTIALS` structures without reading files,
+querying the OS, or launching PowerShell. It does not create certificates, acquire
+credentials, open connections, or change OS settings. The build enables `/sdl`
+and `/analyze`, treating compiler and analysis warnings as errors.
+
+```powershell
+.\examples\mlkem-policy\build.ps1
+.\examples\mlkem-policy\build\mlkem-policy.exe
+```
+
+The structures exist only for the lifetime of the example. Applying them to a real
+connection requires acquiring a credential; strict enforcement also requires checking
+the negotiated group, as described below.
+
 ## How it works
 
 [![schgroups threads, per-port group policies and Schannel calls](docs/architecture.png)](docs/architecture.png)
@@ -87,15 +111,16 @@ do {
 
 // 7. Read back the negotiated group and enforce the policy.
 SecPkgContext_CipherInfo ci = { SECPKGCONTEXT_CIPHERINFO_V1 };
-QueryContextAttributesW(&hCtx, SECPKG_ATTR_CIPHER_INFO, &ci);
-if (ci.dwKeyType != 0x0202) {                 // 0x0202 = MLKEM1024 (IANA TLS NamedGroup)
+if (QueryContextAttributesW(&hCtx, SECPKG_ATTR_CIPHER_INFO, &ci) != SEC_E_OK ||
+    ci.dwKeyType != 0x0202) {                 // 0x0202 = MLKEM1024 (IANA TLS NamedGroup)
     // Schannel ignored a name-based disable (seen with SecP384r1_MLKEM1024). Refuse after the fact:
     SCHANNEL_ALERT_TOKEN t = { SCHANNEL_ALERT, TLS1_ALERT_FATAL, TLS1_ALERT_HANDSHAKE_FAILURE };
-    ApplyControlToken(&hCtx, &{ SECBUFFER_TOKEN, &t });
-    AcceptSecurityContext(&hCred, &hCtx, NULL, ..., &outDesc, ...);   // produces the encrypted alert
-    send(alert record);
+    if (ApplyControlToken(&hCtx, &{ SECBUFFER_TOKEN, &t }) == SEC_E_OK &&
+        AcceptSecurityContext(&hCred, &hCtx, NULL, ..., &outDesc, ...) == SEC_E_OK)
+        send(alert record);                   // best effort
     DeleteSecurityContext(&hCtx);
-    close(socket);
+    closesocket(socket);
+    return;
 }
 
 // 8. Otherwise carry on: DecryptMessage / EncryptMessage, then close_notify via
@@ -122,12 +147,20 @@ All the group logic lives in a standalone module, with no logging, sockets or co
 
 ```cpp
 #include "schannel_groups.h"     // include after winsock2.h if you use sockets
-auto os     = schgroups::GetOsDefaultGroups();                 // check os.has_value()
+auto os = schgroups::GetOsDefaultGroups();
+if (!os) return fail(os.error());
 auto policy = schgroups::GroupPolicy::Build(os->groups, schgroups::Mode::EnableOnly, {L"SecP384r1_MLKEM1024"});
-auto cred   = schgroups::AcquireServerCredential(cert, policy, schgroups::kTls13OnlyServer);
+if (!policy.valid()) return fail("Invalid group policy");
+auto cred = schgroups::AcquireServerCredential(cert, policy, schgroups::kTls13OnlyServer);
+if (!cred) return fail(cred.error());
 // ... handshake with cred->get() ...
-if (schgroups::ViolatesPolicy(&ctx, policy))
-    if (auto alert = schgroups::BuildFatalAlert(cred->get(), &ctx)) { /* send *alert, then close */ }
+if (schgroups::ViolatesPolicy(&ctx, policy)) {
+    if (auto alert = schgroups::BuildFatalAlert(cred->get(), &ctx); alert && !alert->empty())
+        sendAll(sock, *alert);   // best effort; never continue processing the connection
+    DeleteSecurityContext(&ctx);
+    closesocket(sock);
+    return;
+}
 ```
 
 `ViolatesPolicy` fails closed. Once a policy restricts anything, a connection is a violation unless its group is a known code point that maps to an enabled group. A group that isn't reported at all (a TLS 1.2 RSA or DHE key exchange, or a failed query) counts as a violation.
@@ -155,7 +188,7 @@ schgroups --port 8443:enable=SecP384r1_MLKEM1024 --port 9443:disable=curve25519 
 
 - **Port scoping:** `--disable`/`--enable` apply to the `--port` before them. Given before any `--port`, they apply to every port that sets neither. A port with neither uses the OS defaults.
 - **`--disable` and `--enable` are mutually exclusive per port.** `--disable` removes the listed groups from the default list. `--enable` keeps only the listed groups by disabling everything else.
-- **Group names must match the OS list.** `--disable` with a group that isn't in the OS default list is an error and the server won't start. `--enable` warns about such a group and skips it, but fails if none of its groups are in the list. An empty list after either option is also an error.
+- **Group names must match the OS list.** `--disable` with a group that isn't in the OS default list is an error and the server won't start. `--enable` warns about such a group and skips it, but fails if none of its groups are in the list. Both options require a nonempty argument and must leave at least one group enabled.
 - **Source of the OS default list,** in order of preference:
   - the Group Policy `ECC Curve Order` setting, if it is set
   - otherwise `Get-TlsEccCurve`
@@ -174,9 +207,11 @@ Each connection logs the protocol, cipher suite and negotiated group. The server
 .\set-default-groups.ps1
 ```
 
-It disables every group, then enables the seven in order, and prints the result.
+The script saves the original order in memory, adds missing groups, reorders them,
+removes extras, and verifies the result. On error it attempts to restore and verify
+the original order. If restoration fails, it reports the original order for manual recovery.
 
-- **Brief gap:** while it runs, the machine has no key-exchange groups, so new TLS connections, including new RDP sessions, can fail. If it stops partway through, run it again.
+- **Machine-wide change:** updates are not atomic. Interrupting the process can leave the machine partially configured.
 - **Group Policy wins:** a Group Policy `ECC Curve Order` setting overrides this.
 - **Restart schgroups** afterwards; it reads the list once, at startup.
 
@@ -186,11 +221,12 @@ It disables every group, then enables the seven in order, and prints the result.
 openssl s_client -connect localhost:9443 -tls1_3 -groups X25519MLKEM768 -brief
 ```
 
-If the group is disabled, the handshake fails.
+If the group is disabled, Schannel may reject the handshake or the server may refuse
+the connection immediately after negotiation.
 
 ## Full test matrix
 
-`run-tests.ps1` runs 24 OpenSSL tests against the four-port setup: PQ hybrid only, classic only, OS defaults, and pure ML-KEM only. For each test it prints the expected and observed result and PASS/FAIL, then an overall result. The exit code is 0 on pass and 1 on fail.
+`run-tests.ps1` runs 24 OpenSSL tests against the four-port setup: PQ hybrid only, classic only, OS defaults, and pure ML-KEM only. For each test it prints the expected and observed result and PASS/FAIL, then an overall result. Unexpected EOF without a confirming alert is inconclusive and counts as a failure, not proof of refusal. The exit code is 0 on pass and 1 on fail.
 
 ```
 .\schgroups.exe --port 8443 --enable SecP384r1_MLKEM1024 --port 9443 --enable curve25519,NistP256,NistP384 --port 10443 --port 11443 --enable MLKEM1024
@@ -200,6 +236,7 @@ If the group is disabled, the handshake fails.
 ## Security behaviour
 
 - **Loopback by default.** The server listens on `127.0.0.1` and `::1` only. Use `--bind any` for all interfaces, or `--bind <ip>` for one address. Testing from another machine needs one of those.
+- **Handshake refusal.** If Schannel reports `SEC_E_ALGORITHM_MISMATCH` before the server has sent anything and supplies no alert, the server sends a fatal `handshake_failure` alert instead of silently closing.
 - **Disabled groups are enforced after the handshake.** Schannel documents per-credential disable IDs only for the NIST curves (`ECDH_P256`, `ECDH_P384`, `ECDH_P521`). For curve25519 and the ML-KEM groups the server passes the group name, and in testing Schannel refused `X25519_MLKEM768` that way but let `SecP384r1_MLKEM1024` and `MLKEM1024` through. So after every handshake the server checks the negotiated group, and if the port doesn't allow it, sends a fatal `handshake_failure` alert and closes.
 - **What that check can't do.** The client has already finished the handshake when it is refused, so its first application data may have been sent under the disallowed group. Only a group Schannel itself refuses, or an OS-wide `Disable-TlsEccCurve`, prevents that.
 - **`--no-enforce`** turns the check off, to see what Schannel alone accepts.

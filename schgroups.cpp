@@ -32,7 +32,9 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +43,7 @@
 #include <exception>
 #include <expected>
 #include <format>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -306,17 +309,7 @@ constexpr auto           kLingerBudget     = 2s;   // wait for the peer's FIN af
 constexpr auto           kDrainBudget      = 3s;   // wait for open connections at shutdown
 constexpr size_t         kInitialBuffer    = 16 * 1024;
 constexpr size_t         kMaxBuffer        = 64 * 1024;  // > one TLS record; a client needs no more here
-constexpr std::ptrdiff_t kMaxConnections   = 256;
-
-// One permit per live connection thread. Namespace scope so detached threads never touch the stack.
-std::counting_semaphore<kMaxConnections> g_slots{kMaxConnections};
-
-struct SlotGuard {
-    SlotGuard() = default;
-    SlotGuard(const SlotGuard&) = delete;
-    SlotGuard& operator=(const SlotGuard&) = delete;
-    ~SlotGuard() { g_slots.release(); }
-};
+constexpr size_t         kMaxConnections   = 256;
 
 class Socket {
 public:
@@ -397,7 +390,7 @@ constexpr ULONG kAscReq = ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT | ASC_
                           ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM;
 
 struct IoError {
-    enum class Kind { PeerClosed, TimedOut, Network, TooLarge, Sspi };
+    enum class Kind { PeerClosed, Cancelled, TimedOut, Network, TooLarge, Sspi };
     Kind        kind;
     long        code = 0;  // WSA error or SECURITY_STATUS
     std::string note;      // what became of Schannel's alert
@@ -412,6 +405,7 @@ std::string Describe(const IoError& e) {
     using enum IoError::Kind;
     switch (e.kind) {
         case PeerClosed: return "client closed the connection";
+        case Cancelled:  return "server shutting down";
         case TimedOut:   return "timed out";
         case Network:    return "socket error " + Err(e.code);
         case TooLarge:   return "client message too large";
@@ -422,6 +416,7 @@ std::string Describe(const IoError& e) {
 
 struct Conn {
     Socket                           sock;
+    std::stop_token                  stop;
     std::shared_ptr<const PortState> port;
     SecurityContext                  ctx;
     std::vector<char>                in = std::vector<char>(kInitialBuffer);
@@ -430,22 +425,27 @@ struct Conn {
     bool                             sentAny = false;  // any byte sent to the peer yet
 };
 
-// Time left before the connection's deadline, as a socket timeout; nullopt once it has passed.
-std::optional<DWORD> RemainingMs(const Conn& c) {
-    const auto left = std::chrono::ceil<std::chrono::milliseconds>(c.deadline - Clock::now());
-    if (left <= 0ms) return std::nullopt;
-    return static_cast<DWORD>(left.count());
+// Bound each wait so shutdown can interrupt idle connections before their normal deadline.
+IoResult WaitForIo(const Conn& c, short events) {
+    while (!c.stop.stop_requested()) {
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(c.deadline - Clock::now());
+        if (left <= 0ms) return Fail(IoError::Kind::TimedOut);
+        WSAPOLLFD pfd{c.sock.get(), events, 0};
+        const int ready = WSAPoll(&pfd, 1, static_cast<int>(std::min(left, 250ms).count()));
+        if (ready < 0) return Fail(IoError::Kind::Network, WSAGetLastError());
+        if (ready > 0) return {};  // send/recv reports the actual error or peer close
+    }
+    return Fail(IoError::Kind::Cancelled);
 }
 
 IoResult SendAll(Conn& c, std::span<const std::byte> data) {
     while (!data.empty()) {
-        const auto ms = RemainingMs(c);
-        if (!ms) return Fail(IoError::Kind::TimedOut);
-        setsockopt(c.sock.get(), SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&*ms), sizeof(DWORD));
+        if (auto ready = WaitForIo(c, POLLWRNORM); !ready) return ready;
         const int r = send(c.sock.get(), reinterpret_cast<const char*>(data.data()),
                            static_cast<int>(std::min<size_t>(data.size(), 1 << 20)), 0);
         if (r <= 0) {
             const int e = WSAGetLastError();
+            if (e == WSAEWOULDBLOCK) continue;
             return Fail(e == WSAETIMEDOUT ? IoError::Kind::TimedOut : IoError::Kind::Network, e);
         }
         data = data.subspan(static_cast<size_t>(r));
@@ -456,21 +456,22 @@ IoResult SendAll(Conn& c, std::span<const std::byte> data) {
 
 // Appends whatever arrives next to c.in, within the deadline and the buffer cap.
 IoResult RecvMore(Conn& c) {
-    const auto ms = RemainingMs(c);
-    if (!ms) return Fail(IoError::Kind::TimedOut);
     if (c.inLen == c.in.size()) {
         if (c.in.size() >= kMaxBuffer) return Fail(IoError::Kind::TooLarge);
         c.in.resize(std::min(c.in.size() * 2, kMaxBuffer));
     }
-    setsockopt(c.sock.get(), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&*ms), sizeof(DWORD));
-    const int r = recv(c.sock.get(), c.in.data() + c.inLen, static_cast<int>(c.in.size() - c.inLen), 0);
-    if (r > 0) {
-        c.inLen += static_cast<size_t>(r);
-        return {};
+    for (;;) {
+        if (auto ready = WaitForIo(c, POLLRDNORM); !ready) return ready;
+        const int r = recv(c.sock.get(), c.in.data() + c.inLen, static_cast<int>(c.in.size() - c.inLen), 0);
+        if (r > 0) {
+            c.inLen += static_cast<size_t>(r);
+            return {};
+        }
+        if (r == 0) return Fail(IoError::Kind::PeerClosed);
+        const int e = WSAGetLastError();
+        if (e == WSAEWOULDBLOCK) continue;
+        return Fail(e == WSAETIMEDOUT ? IoError::Kind::TimedOut : IoError::Kind::Network, e);
     }
-    if (r == 0) return Fail(IoError::Kind::PeerClosed);
-    const int e = WSAGetLastError();
-    return Fail(e == WSAETIMEDOUT ? IoError::Kind::TimedOut : IoError::Kind::Network, e);
 }
 
 // Half-closes, then reads until the peer closes too (bounded), so the socket is not reset with
@@ -480,10 +481,9 @@ void CloseGracefully(Conn& c) {
     c.deadline = std::min(c.deadline, Clock::now() + kLingerBudget);
     std::array<char, 2048> sink{};
     for (size_t total = 0; total < kMaxBuffer;) {
-        const auto ms = RemainingMs(c);
-        if (!ms) break;
-        setsockopt(c.sock.get(), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&*ms), sizeof(DWORD));
+        if (!WaitForIo(c, POLLRDNORM)) break;
         const int r = recv(c.sock.get(), sink.data(), static_cast<int>(sink.size()), 0);
+        if (r == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) continue;
         if (r <= 0) break;
         total += static_cast<size_t>(r);
     }
@@ -539,7 +539,15 @@ IoResult Handshake(Conn& c, bool needRecv) {
         if (!token.empty())
             if (auto r = SendAll(c, token); !r) return r;
 
-        if (FAILED(ss)) return Fail(IoError::Kind::Sspi, ss, ForwardAlert(c, alert, !token.empty()));
+        if (FAILED(ss)) {
+            // Schannel can reject the initial offer without returning any alert.
+            // Only before ServerHello can we supply a plaintext handshake_failure.
+            if (ss == SEC_E_ALGORITHM_MISMATCH && !c.sentAny && token.empty() && alert.empty()) {
+                constexpr std::array failure{std::byte{TLS1_ALERT_FATAL}, std::byte{TLS1_ALERT_HANDSHAKE_FAILURE}};
+                return Fail(IoError::Kind::Sspi, ss, ForwardAlert(c, failure, false));
+            }
+            return Fail(IoError::Kind::Sspi, ss, ForwardAlert(c, alert, !token.empty()));
+        }
 
         if (inB[1].BufferType == SECBUFFER_EXTRA && inB[1].cbBuffer && inB[1].cbBuffer <= c.inLen) {
             std::memmove(c.in.data(), c.in.data() + (c.inLen - inB[1].cbBuffer), inB[1].cbBuffer);
@@ -639,9 +647,10 @@ void Refuse(Conn& c, std::string_view peer, const Negotiated& n, std::string_vie
     CloseGracefully(c);
 }
 
-void HandleConn(std::shared_ptr<const PortState> port, Socket sock, std::string peer) {
+void HandleConn(std::stop_token stop, std::shared_ptr<const PortState> port, Socket sock, std::string peer) {
     Conn c;
     c.sock = std::move(sock);
+    c.stop = stop;
     c.port = std::move(port);
     const PortState& ps = *c.port;
     peer += std::format(" -> :{}", ps.port);
@@ -734,7 +743,7 @@ void HandleConn(std::shared_ptr<const PortState> port, Socket sock, std::string 
     const std::string resp = plain.starts_with("GET ") || plain.starts_with("HEAD ")
                                  ? std::format("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n"
                                                "Connection: close\r\n\r\n{}",
-                                               body.size(), body)
+                                               body.size(), plain.starts_with("HEAD ") ? std::string_view{} : std::string_view{body})
                                  : body;
     if (SendTls(c, sz, resp)) {
         TlsShutdown(c);
@@ -806,7 +815,51 @@ std::expected<Socket, int> Listen(Endpoint e, uint16_t port) {
     return s;
 }
 
-void AcceptLoop(std::stop_token stop, SOCKET listener, std::shared_ptr<const PortState> port) {
+class ConnectionWorkers {
+    struct Worker {
+        bool active = false;
+        std::jthread thread;
+    };
+
+    std::mutex mutex_;
+    std::condition_variable done_;
+    std::array<Worker, kMaxConnections> workers_;
+
+public:
+    bool Start(std::shared_ptr<const PortState> port, Socket sock, std::string peer) {
+        std::lock_guard lock(mutex_);
+        auto slot = std::ranges::find(workers_, false, &Worker::active);
+        if (slot == workers_.end()) return false;
+        slot->thread = std::jthread([this, slot, port = std::move(port), sock = std::move(sock),
+                                     peer = std::move(peer)](std::stop_token stop) mutable {
+            try {
+                HandleConn(stop, std::move(port), std::move(sock), std::move(peer));
+            } catch (const std::exception& e) {
+                Log("connection error: {}", e.what());
+            }
+            std::lock_guard finished(mutex_);
+            slot->active = false;
+            done_.notify_one();
+        });
+        slot->active = true;
+        return true;
+    }
+
+    // Called only after the acceptors have joined, so no new workers can start.
+    void Drain() {
+        std::unique_lock lock(mutex_);
+        const bool idle = done_.wait_for(lock, kDrainBudget, [&] {
+            return std::ranges::none_of(workers_, &Worker::active);
+        });
+        lock.unlock();
+        if (!idle)
+            for (auto& worker : workers_) worker.thread.request_stop();
+        for (auto& worker : workers_)
+            if (worker.thread.joinable()) worker.thread.join();
+    }
+};
+
+void AcceptLoop(std::stop_token stop, SOCKET listener, std::shared_ptr<const PortState> port, ConnectionWorkers& workers) {
     Clock::time_point lastLimitLog{};
     while (!stop.stop_requested()) {
         WSAPOLLFD pfd{listener, POLLRDNORM, 0};
@@ -821,27 +874,20 @@ void AcceptLoop(std::stop_token stop, SOCKET listener, std::shared_ptr<const Por
         int len = sizeof(a);
         Socket s{accept(listener, reinterpret_cast<sockaddr*>(&a), &len)};
         if (!s) continue;  // the pending connection went away
-        u_long blocking = 0;  // accepted sockets inherit the listener's non-blocking mode
-        ioctlsocket(s.get(), FIONBIO, &blocking);
-
-        if (!g_slots.try_acquire()) {  // at the cap: drop (the Socket destructor closes it)
-            if (const auto now = Clock::now(); now - lastLimitLog > 1s) {
-                Log(":{} connection limit ({}) reached; dropping new connections", port->port, kMaxConnections);
-                lastLimitLog = now;
-            }
+        u_long nonBlocking = 1;
+        if (ioctlsocket(s.get(), FIONBIO, &nonBlocking) != 0) {
+            Log(":{} cannot set non-blocking mode: {}", port->port, Err(WSAGetLastError()));
             continue;
         }
+
         try {
-            std::thread([port, s = std::move(s), peer = PeerName(a)]() mutable {
-                const SlotGuard slot;
-                try {
-                    HandleConn(std::move(port), std::move(s), std::move(peer));
-                } catch (const std::exception& e) {
-                    Log("connection error: {}", e.what());
+            if (!workers.Start(port, std::move(s), PeerName(a))) {
+                if (const auto now = Clock::now(); now - lastLimitLog > 1s) {
+                    Log(":{} connection limit ({}) reached; dropping new connections", port->port, kMaxConnections);
+                    lastLimitLog = now;
                 }
-            }).detach();
-        } catch (const std::exception& e) {  // the thread never started, so its SlotGuard never existed
-            g_slots.release();
+            }
+        } catch (const std::exception& e) {
             Log(":{} cannot start a connection thread: {}", port->port, e.what());
         }
     }
@@ -949,6 +995,7 @@ BOOL WINAPI CtrlHandler(DWORD) {
 
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
+    ConnectionWorkers workers;
     Server srv;
     auto& o = srv.opt;
 
@@ -962,10 +1009,13 @@ int wmain(int argc, wchar_t** argv) {
         if (a == L"--port") {
             std::wstring v = next();
             auto colon = v.find(L':');
-            unsigned long n = std::wcstoul(v.substr(0, colon).c_str(), nullptr, 10);
-            if (n == 0 || n > 65535) { Log("bad port: {}", U8(v)); return 2; }
+            const auto number = U8(std::wstring_view(v).substr(0, colon));
+            uint16_t n = 0;
+            const auto end = number.data() + number.size();
+            const auto [ptr, error] = std::from_chars(number.data(), end, n);
+            if (error != std::errc{} || ptr != end || n == 0) { Log("bad port: {}", U8(v)); return 2; }
             PortCfg pc;
-            pc.port = static_cast<uint16_t>(n);
+            pc.port = n;
             if (std::ranges::contains(o.ports, pc.port, &PortCfg::port)) {
                 Log("duplicate port {}", pc.port);
                 return 2;
@@ -1061,7 +1111,7 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     for (auto& l : srv.listeners)
-        for (const auto& s : l.sockets) l.acceptors.emplace_back(AcceptLoop, s.get(), l.state);
+        for (const auto& s : l.sockets) l.acceptors.emplace_back(AcceptLoop, s.get(), l.state, std::ref(workers));
     std::string portsList;
     for (const auto& l : srv.listeners) portsList += (portsList.empty() ? "" : ", ") + std::to_string(l.port);
     Log("ready on {} -- q + Enter to quit\n", portsList);
@@ -1074,14 +1124,9 @@ int wmain(int argc, wchar_t** argv) {
         forever.acquire();
     }
 
-    // Stop accepting (each accept loop notices within its poll interval), then give open
-    // connections a moment. Connection threads own what they use, so leaving some behind is safe.
     for (auto& l : srv.listeners)
         for (auto& t : l.acceptors) t.request_stop();
     for (auto& l : srv.listeners) l.acceptors.clear();  // joins
-    const auto until = Clock::now() + kDrainBudget;
-    std::ptrdiff_t idle = 0;
-    while (idle < kMaxConnections && g_slots.try_acquire_until(until)) ++idle;
-    if (idle < kMaxConnections) Log("{} connection(s) still open at exit", kMaxConnections - idle);
+    workers.Drain();
     return bail(0);
 }

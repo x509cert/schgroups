@@ -88,7 +88,10 @@ function Invoke-Probe([int] $port, [string] $groups, [bool] $hrr) {
     if ($out -match 'connect:errno|Connection refused|connect error|No connection could be made') {
         return @{ Kind = 'NOCONN';    Text = 'no connection (server running?)' }
     }
-    if ($neg -and $out -match 'alert number 40|alert handshake failure|unexpected eof') {
+    if ($out -match 'unexpected eof' -and $out -notmatch 'alert number 40|alert handshake failure') {
+        return @{ Kind = 'INCONCLUSIVE'; Text = 'Unexpected EOF (no confirmed refusal)' }
+    }
+    if ($neg -and $out -match 'alert number 40|alert handshake failure') {
         return @{ Kind = 'REFUSED';   Text = "REFUSED after handshake ($neg)" }
     }
     if ($neg) {
@@ -96,7 +99,6 @@ function Invoke-Probe([int] $port, [string] $groups, [bool] $hrr) {
         if ($hrr) { $t += $(if ($helloCount -ge 2) { ' (via HRR)' } else { ' (no HRR seen)' }) }
         return @{ Kind = 'OK'; Group = $neg; Hrr = ($helloCount -ge 2); Text = $t }
     }
-    if ($out -match 'unexpected eof') { return @{ Kind = 'REFUSED'; Text = 'REFUSED by Schannel (EOF, no alert)' } }
     if ($out -match 'alert ([a-z ]+)') { return @{ Kind = 'REFUSED'; Text = "REFUSED (alert $($Matches[1].Trim()))" } }
     return @{ Kind = 'FAILED'; Text = 'FAILED (unrecognized output)' }
 }
@@ -134,6 +136,7 @@ foreach ($t in $tests) {
             else { 'Negotiated' }
         }
         'REFUSED' { 'Refused' }
+        'INCONCLUSIVE' { 'Inconclusive (EOF)' }
         'NA'      { 'n/a (OpenSSL lacks group)' }
         'NOCONN'  { 'No connection' }
         default   { 'Error' }

@@ -5,6 +5,7 @@
 #include <ncrypt.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <cwctype>
 #include <iterator>
@@ -166,17 +167,27 @@ std::optional<std::vector<std::wstring>> GetTlsEccCurve(std::wstring& err) {
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 0)) { err = L"CreatePipe failed"; return std::nullopt; }
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-
     SIZE_T attrSize = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
     std::vector<BYTE> attrBuf(attrSize);
     auto attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
-    InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize);
+    if (!attrSize || !InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize)) {
+        CloseHandle(rd);
+        CloseHandle(wr);
+        err = L"cannot initialize PowerShell process attributes";
+        return std::nullopt;
+    }
     HANDLE inherit[] = {wr};
-    UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof(inherit), nullptr, nullptr);
+    if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof(inherit), nullptr, nullptr)) {
+        DeleteProcThreadAttributeList(attrs);
+        CloseHandle(rd);
+        CloseHandle(wr);
+        err = L"cannot set PowerShell handle list";
+        return std::nullopt;
+    }
 
     STARTUPINFOEXW si{};
+    si.lpAttributeList = attrs;
     si.StartupInfo.cb = sizeof(si);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     si.StartupInfo.hStdOutput = wr;
@@ -188,16 +199,50 @@ std::optional<std::vector<std::wstring>> GetTlsEccCurve(std::wstring& err) {
     CloseHandle(wr);
     if (!ok) { CloseHandle(rd); err = L"cannot start powershell.exe"; return std::nullopt; }
 
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 120s;
     std::string out;
     char buf[4096];
-    DWORD n = 0;
-    while (ReadFile(rd, buf, sizeof(buf), &n, nullptr) && n) out.append(buf, n);
+    bool exited = false;
+    bool pipeClosed = false;
+    for (;;) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            err = L"Get-TlsEccCurve timed out";
+            break;
+        }
+        // Never block waiting for output: PowerShell may stall with its pipe still open.
+        DWORD available = 0;
+        if (!pipeClosed && !PeekNamedPipe(rd, nullptr, 0, nullptr, &available, nullptr)) {
+            if (GetLastError() != ERROR_BROKEN_PIPE) {
+                err = L"cannot inspect PowerShell output";
+                break;
+            }
+            pipeClosed = true;
+        }
+        if (available != 0) {
+            DWORD n = 0;
+            if (!ReadFile(rd, buf, std::min<DWORD>(available, sizeof(buf)), &n, nullptr) || n == 0) {
+                err = L"cannot read PowerShell output";
+                break;
+            }
+            out.append(buf, n);
+            continue;
+        }
+        if (exited) break;
+        const DWORD wait = WaitForSingleObject(pi.hProcess, 25);
+        if (wait == WAIT_OBJECT_0) exited = true;
+        else if (wait != WAIT_TIMEOUT) {
+            err = L"cannot wait for PowerShell";
+            break;
+        }
+    }
     CloseHandle(rd);
-    if (WaitForSingleObject(pi.hProcess, 120'000) == WAIT_TIMEOUT) TerminateProcess(pi.hProcess, 1);
+    if (!exited && !TerminateProcess(pi.hProcess, 1)) err += L"; cannot terminate PowerShell";
     DWORD exitCode = 1;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
+    if (err.empty() && !GetExitCodeProcess(pi.hProcess, &exitCode)) err = L"cannot read PowerShell exit code";
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+    if (!err.empty()) return std::nullopt;
 
     std::vector<std::wstring> names;
     size_t pos = 0;
@@ -293,6 +338,10 @@ GroupPolicy GroupPolicy::Build(const std::vector<std::wstring>& baseGroups, Mode
             }
             for (const auto& b : baseGroups)
                 if (SameGroup(b, n) && !std::ranges::contains(p.disabled_, b)) p.disabled_.push_back(b);
+        }
+        if (p.Enabled().empty()) {
+            warn(L"the disable policy would leave no groups enabled");
+            p.valid_ = false;
         }
     } else if (mode == Mode::EnableOnly) {
         for (const auto& n : names)
