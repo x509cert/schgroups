@@ -23,6 +23,10 @@ querying the OS, or launching PowerShell. It does not create certificates, acqui
 credentials, open connections, or change OS settings. The build enables `/sdl`
 and `/analyze`, treating compiler and analysis warnings as errors.
 
+In Visual Studio, open `examples\mlkem-policy\mlkem-policy.vcxproj`, choose **Debug | x64**,
+and press **F5** to debug or **Ctrl+F5** to run without debugging.
+Alternatively, build and run from PowerShell:
+
 ```powershell
 .\examples\mlkem-policy\build.ps1
 .\examples\mlkem-policy\build\mlkem-policy.exe

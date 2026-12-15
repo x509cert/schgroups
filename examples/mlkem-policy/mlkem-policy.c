@@ -9,8 +9,7 @@
 #include <wchar.h>
 
 _Ret_notnull_ _Post_readable_size_(*count)
-static PCWSTR const *GetGroupsFromConfig(_Out_ size_t *count)
-{
+static PCWSTR const *GetGroupsFromConfig(_Out_ size_t *count) {
     static PCWSTR const groups[] = {
         L"SecP384r1_MLKEM1024",
         L"X25519_MLKEM768",
@@ -20,16 +19,19 @@ static PCWSTR const *GetGroupsFromConfig(_Out_ size_t *count)
         L"ECDH_P256",
         L"ECDH_P521"
     };
+
     /* Both config lists use Schannel IDs, e.g. ECDH_P256 and ECDH_P384.
-       PowerShell Get-TlsEccCurve returns NistP256 and NistP384 instead. */
+       PowerShell Get-TlsEccCurve returns NistP256 and NistP384 instead.
+       In production, enumerate the host OS list so OS/GPO changes cannot drift
+       from this blocklist, and enforce an allowlist post-handshake because
+       Schannel only documents ECDH_P256/P384/P521 in CRYPTO_SETTINGS. */
 
     *count = _countof(groups);
     return groups;
 }
 
 _Ret_notnull_ _Post_readable_size_(*count)
-static PCWSTR const *GetGroupsToDisableFromConfig(_Out_ size_t *count)
-{
+static PCWSTR const *GetGroupsToDisableFromConfig(_Out_ size_t *count) {
     static PCWSTR const groups[] = {
         L"curve25519",
         L"ECDH_P384",
@@ -41,16 +43,20 @@ static PCWSTR const *GetGroupsToDisableFromConfig(_Out_ size_t *count)
     return groups;
 }
 
+static int SameGroupName(_In_ PCWSTR a, _In_ PCWSTR b) {
+    return CompareStringOrdinal(a, -1, b, -1, TRUE) == CSTR_EQUAL;
+}
+
 _Check_return_ _Success_(return != 0)
 static int BuildPolicy(
     _In_reads_(groupCount) PCWSTR const *groups,
     _In_ size_t groupCount,
-    _In_reads_(disableCount) PCWSTR const *groupsToDisable,
+    _In_reads_opt_(disableCount) PCWSTR const *groupsToDisable,
     _In_ size_t disableCount,
     _Out_writes_all_(SCH_CRED_MAX_SUPPORTED_CRYPTO_SETTINGS) CRYPTO_SETTINGS *disabled,
     _Out_writes_all_(SCH_CRED_MAX_SUPPORTED_CRYPTO_SETTINGS) WCHAR algorithmIds[][256],
-    _Out_ TLS_PARAMETERS *policy)
-{
+    _Out_ TLS_PARAMETERS *policy) {
+
     DWORD disabledCount = 0;
     size_t kept = 0;
     size_t j = 0;
@@ -61,6 +67,10 @@ static int BuildPolicy(
 
     if (groupCount == 0) {
         fputs("error: the configured default group list is empty\n", stderr);
+        return 0;
+    }
+    if (disableCount != 0 && groupsToDisable == NULL) {
+        fputs("error: the disable list is null\n", stderr);
         return 0;
     }
     for (size_t i = 0; i < groupCount; ++i) {
@@ -75,7 +85,7 @@ static int BuildPolicy(
             return 0;
         }
         for (j = 0; j < groupCount; ++j) {
-            if (_wcsicmp(groupsToDisable[i], groups[j]) == 0)
+            if (SameGroupName(groupsToDisable[i], groups[j]))
                 break;
         }
         if (j == groupCount) {
@@ -88,30 +98,37 @@ static int BuildPolicy(
     for (size_t i = 0; i < groupCount; ++i) {
         size_t length;
         size_t bytes;
+        size_t k;
+
+        for (k = 0; k < i; ++k) {
+            if (SameGroupName(groups[i], groups[k]))
+                break;
+        }
+        if (k < i)
+            continue;
 
         for (j = 0; j < disableCount; ++j) {
-            if (_wcsicmp(groups[i], groupsToDisable[j]) == 0)
+            if (SameGroupName(groups[i], groupsToDisable[j]))
                 break;
         }
         if (j == disableCount) {
-            printf("keep     %ls\n", groups[i]);
             ++kept;
             continue;
         }
 
         if (disabledCount == SCH_CRED_MAX_SUPPORTED_CRYPTO_SETTINGS) {
             fputs("error: too many groups to disable in one Schannel policy\n", stderr);
-            return 0;
+            goto fail;
         }
         length = wcsnlen_s(groups[i], _countof(algorithmIds[disabledCount]));
         if (length == _countof(algorithmIds[disabledCount])) {
             fprintf(stderr, "error: Schannel identifier for '%ls' is too long\n", groups[i]);
-            return 0;
+            goto fail;
         }
         if (wcscpy_s(algorithmIds[disabledCount], _countof(algorithmIds[disabledCount]),
                      groups[i]) != 0) {
             fprintf(stderr, "error: could not copy the Schannel identifier for '%ls'\n", groups[i]);
-            return 0;
+            goto fail;
         }
 
         bytes = length * sizeof(WCHAR);
@@ -120,12 +137,11 @@ static int BuildPolicy(
         disabled[disabledCount].strCngAlgId.Length = (USHORT)bytes;
         disabled[disabledCount].strCngAlgId.MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
         ++disabledCount;
-        printf("disable  %ls\n", groups[i]);
     }
 
     if (kept == 0) {
         fputs("error: the configuration disables every default group\n", stderr);
-        return 0;
+        goto fail;
     }
 
     policy->grbitDisabledProtocols =
@@ -133,22 +149,42 @@ static int BuildPolicy(
         SP_PROT_TLS1_1_SERVER | SP_PROT_TLS1_2_SERVER;
     policy->cDisabledCrypto = disabledCount;
     policy->pDisabledCrypto = disabledCount != 0 ? disabled : NULL;
+
+    for (size_t i = 0; i < groupCount; ++i) {
+        size_t k;
+
+        for (k = 0; k < i; ++k) {
+            if (SameGroupName(groups[i], groups[k]))
+                break;
+        }
+        if (k < i)
+            continue;
+
+        for (j = 0; j < disableCount; ++j) {
+            if (SameGroupName(groups[i], groupsToDisable[j]))
+                break;
+        }
+        printf("%s  %ls\n", j == disableCount ? "keep   " : "disable", groups[i]);
+    }
     return 1;
+
+fail:
+    memset(disabled, 0, sizeof(*disabled) * SCH_CRED_MAX_SUPPORTED_CRYPTO_SETTINGS);
+    memset(algorithmIds, 0, sizeof(*algorithmIds) * SCH_CRED_MAX_SUPPORTED_CRYPTO_SETTINGS);
+    memset(policy, 0, sizeof(*policy));
+    return 0;
 }
 
-int main(void)
-{
+int main(void) {
     CRYPTO_SETTINGS disabled[SCH_CRED_MAX_SUPPORTED_CRYPTO_SETTINGS];
     WCHAR algorithmIds[SCH_CRED_MAX_SUPPORTED_CRYPTO_SETTINGS][256];
     TLS_PARAMETERS policy;
     SCH_CREDENTIALS config = {0};
-    PCWSTR const *groups;
-    PCWSTR const *groupsToDisable;
-    size_t groupCount;
-    size_t disableCount;
+    size_t groupCount = 0;
+    size_t disableCount = 0;
 
-    groups = GetGroupsFromConfig(&groupCount);
-    groupsToDisable = GetGroupsToDisableFromConfig(&disableCount);
+    PCWSTR const* groups = GetGroupsFromConfig(&groupCount);
+    PCWSTR const* groupsToDisable = GetGroupsToDisableFromConfig(&disableCount);
     puts("Mock configuration only; 'keep' does not enforce a negotiated group.");
     if (!BuildPolicy(groups, groupCount, groupsToDisable, disableCount,
                      disabled, algorithmIds, &policy))
@@ -162,6 +198,58 @@ int main(void)
     /* config, policy, disabled and algorithmIds must stay alive together until consumed. */
     printf("\nTLS 1.3 policy prepared: %lu disable entries.\n",
            (unsigned long)config.pTlsParameters->cDisabledCrypto);
-    puts("No credentials acquired, connections opened or OS settings changed.");
+
+    /*
+     * Next steps in a Schannel server (illustrative only; link Secur32.lib):
+     * serverCert is a PCCERT_CONTEXT with an accessible private key.
+     *
+     * CredHandle credential;
+     * CtxtHandle context;
+     * TimeStamp expiry;
+     * ULONG attributes = 0;
+     * SECURITY_STATUS status;
+     *
+     * SecInvalidateHandle(&credential);
+     * config.cCreds = 1;
+     * config.paCred = &serverCert;
+     * status = AcquireCredentialsHandleW(
+     *     NULL, UNISP_NAME_W, SECPKG_CRED_INBOUND, NULL, &config,
+     *     NULL, NULL, &credential, &expiry);
+     * if (status != SEC_E_OK) {
+     *     fprintf(stderr, "AcquireCredentialsHandleW: 0x%08lX\n", (ULONG)status);
+     *     return EXIT_FAILURE;
+     * }
+     *
+     * // First call for one connection. Prepare two SecBufferDesc values:
+     * // input: ClientHello bytes (SECBUFFER_TOKEN) and SECBUFFER_EMPTY;
+     * // output: empty SECBUFFER_TOKEN and SECBUFFER_ALERT buffers.
+     * SecInvalidateHandle(&context);
+     * status = AcceptSecurityContext(
+     *     &credential, NULL, &input,
+     *     ASC_REQ_STREAM | ASC_REQ_CONFIDENTIALITY | ASC_REQ_ALLOCATE_MEMORY |
+     *     ASC_REQ_EXTENDED_ERROR | ASC_REQ_REPLAY_DETECT | ASC_REQ_SEQUENCE_DETECT,
+     *     0, &context, &output, &attributes, &expiry);
+     *
+     * // On both success and failure, send any non-empty SECBUFFER_TOKEN or
+     * // SECBUFFER_ALERT output and free Schannel-allocated buffers with
+     * // FreeContextBuffer. On SEC_E_INCOMPLETE_MESSAGE, append more input and
+     * // retry. On SEC_I_CONTINUE_NEEDED, preserve SECBUFFER_EXTRA and continue
+     * // with &context.
+     * //
+     * // Only after SEC_E_OK, fail closed by verifying the negotiated key-
+     * // establishment group before processing any application data:
+     * //   SecPkgContext_CipherInfo cipherInfo = {0};
+     * //   cipherInfo.dwVersion = SECPKGCONTEXT_CIPHERINFO_V1;
+     * //   status = QueryContextAttributesW(
+     * //       &context, SECPKG_ATTR_CIPHER_INFO, &cipherInfo);
+     * // If status != SEC_E_OK, cipherInfo.dwKeyType == 0, or dwKeyType is not
+     * // in the allowed TLS group IDs, emit a fatal alert (SCHANNEL_ALERT_TOKEN
+     * // + ApplyControlToken) and unconditionally delete the context and close
+     * // the connection.
+     * //
+     * // If SecIsValidHandle(&context), call DeleteSecurityContext(&context) on
+     * // every exit path. Call FreeCredentialsHandle(&credential) after all
+     * // connections have finished.
+     */
     return EXIT_SUCCESS;
 }
