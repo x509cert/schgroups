@@ -12,14 +12,17 @@ The OS configuration is never changed.
 
 `examples\mlkem-policy` is self-contained: copy the directory and build with Visual Studio
 or Build Tools (x64 C++ tools and a Windows SDK). `GetGroupsFromConfig()` returns
-hard-coded defaults; `GetGroupsToDisableFromConfig()` returns the groups to remove.
+hard-coded defaults; `GetAllowedGroupsFromConfig()` returns the allow list of groups to
+keep (which may include allowed groups not present in the default list).
 Both lists use Schannel restriction identifiers directly (`ECDH_P384`, for example,
 not the `NistP384` name returned by PowerShell's `Get-TlsEccCurve`).
-Only MLKEM groups remain in the mock configuration. The sample builds a disable list,
-not an allowlist: it cannot exclude additional groups present on the actual OS or
-guarantee which group a live handshake will negotiate. The SAL-annotated C code prepares
-TLS 1.3 `TLS_PARAMETERS` and `SCH_CREDENTIALS` structures without reading files,
-querying the OS, or launching PowerShell. It does not create certificates, acquire
+`BuildPolicy()` translates the allow list into Schannel's `pDisabledCrypto` disable list
+by disabling every default group not in the allow list, leaving only ML-KEM groups in the
+mock configuration. Because Schannel's credential policy is still a disable list, the mock
+default list cannot exclude additional groups present on the actual OS or guarantee which
+group a live handshake will negotiate without post-handshake verification. The SAL-annotated
+C code prepares TLS 1.3 `TLS_PARAMETERS` and `SCH_CREDENTIALS` structures without reading
+files, querying the OS, or launching PowerShell. It does not create certificates, acquire
 credentials, open connections, or change OS settings. The build enables `/sdl`
 and `/analyze`, treating compiler and analysis warnings as errors.
 

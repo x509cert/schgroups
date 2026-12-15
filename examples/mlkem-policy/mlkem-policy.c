@@ -8,6 +8,16 @@
 #include <string.h>
 #include <wchar.h>
 
+
+/* 
+  Mimics a config file with a list of OS groups. 
+  Both config lists use Schannel IDs, e.g. ECDH_P256 and ECDH_P384.
+  PowerShell Get-TlsEccCurve returns NistP256 and NistP384 instead.
+  In production, enumerate the host OS list so OS/GPO changes cannot drift
+  from the generated Schannel blocklist, and enforce the allow list
+  post-handshake because Schannel only documents ECDH_P256/P384/P521 in CRYPTO_SETTINGS. 
+*/
+
 _Ret_notnull_ _Post_readable_size_(*count)
 static PCWSTR const *GetGroupsFromConfig(_Out_ size_t *count) {
     static PCWSTR const groups[] = {
@@ -20,30 +30,34 @@ static PCWSTR const *GetGroupsFromConfig(_Out_ size_t *count) {
         L"ECDH_P521"
     };
 
-    /* Both config lists use Schannel IDs, e.g. ECDH_P256 and ECDH_P384.
-       PowerShell Get-TlsEccCurve returns NistP256 and NistP384 instead.
-       In production, enumerate the host OS list so OS/GPO changes cannot drift
-       from this blocklist, and enforce an allowlist post-handshake because
-       Schannel only documents ECDH_P256/P384/P521 in CRYPTO_SETTINGS. */
+    if (count == NULL)
+        abort();
 
     *count = _countof(groups);
     return groups;
 }
 
+/* 
+  This could be a setting like:
+  AllowedGroups: SecP384r1_MLKEM1024, X25519_MLKEM768, MLKEM1024, SecP256r1_MLKEM768
+*/
 _Ret_notnull_ _Post_readable_size_(*count)
-static PCWSTR const *GetGroupsToDisableFromConfig(_Out_ size_t *count) {
+static PCWSTR const *GetAllowedGroupsFromConfig(_Out_ size_t *count) {
     static PCWSTR const groups[] = {
-        L"curve25519",
-        L"ECDH_P384",
-        L"ECDH_P256",
-        L"ECDH_P521"
+        L"SecP384r1_MLKEM1024",
+        L"X25519_MLKEM768",
+        L"MLKEM1024",
+        L"SecP256r1_MLKEM768" 
     };
 
+    if (count == NULL)
+        abort();
+
     *count = _countof(groups);
     return groups;
 }
 
-static int SameGroupName(_In_ PCWSTR a, _In_ PCWSTR b) {
+static int SameGroupName(_In_z_ PCWSTR a, _In_z_ PCWSTR b) {
     return CompareStringOrdinal(a, -1, b, -1, TRUE) == CSTR_EQUAL;
 }
 
@@ -51,8 +65,8 @@ _Check_return_ _Success_(return != 0)
 static int BuildPolicy(
     _In_reads_(groupCount) PCWSTR const *groups,
     _In_ size_t groupCount,
-    _In_reads_opt_(disableCount) PCWSTR const *groupsToDisable,
-    _In_ size_t disableCount,
+    _In_reads_(allowedCount) PCWSTR const *allowedGroups,
+    _In_ size_t allowedCount,
     _Out_writes_all_(SCH_CRED_MAX_SUPPORTED_CRYPTO_SETTINGS) CRYPTO_SETTINGS *disabled,
     _Out_writes_all_(SCH_CRED_MAX_SUPPORTED_CRYPTO_SETTINGS) WCHAR algorithmIds[][256],
     _Out_ TLS_PARAMETERS *policy) {
@@ -69,8 +83,8 @@ static int BuildPolicy(
         fputs("error: the configured default group list is empty\n", stderr);
         return 0;
     }
-    if (disableCount != 0 && groupsToDisable == NULL) {
-        fputs("error: the disable list is null\n", stderr);
+    if (allowedCount == 0) {
+        fputs("error: the allowed group list is empty\n", stderr);
         return 0;
     }
     for (size_t i = 0; i < groupCount; ++i) {
@@ -79,18 +93,9 @@ static int BuildPolicy(
             return 0;
         }
     }
-    for (size_t i = 0; i < disableCount; ++i) {
-        if (groupsToDisable[i] == NULL || groupsToDisable[i][0] == L'\0') {
-            fputs("error: the disable list contains an empty group name\n", stderr);
-            return 0;
-        }
-        for (j = 0; j < groupCount; ++j) {
-            if (SameGroupName(groupsToDisable[i], groups[j]))
-                break;
-        }
-        if (j == groupCount) {
-            fprintf(stderr, "error: disabled group '%ls' is not in the default list\n",
-                    groupsToDisable[i]);
+    for (size_t i = 0; i < allowedCount; ++i) {
+        if (allowedGroups[i] == NULL || allowedGroups[i][0] == L'\0') {
+            fputs("error: the allowed list contains an empty group name\n", stderr);
             return 0;
         }
     }
@@ -107,11 +112,11 @@ static int BuildPolicy(
         if (k < i)
             continue;
 
-        for (j = 0; j < disableCount; ++j) {
-            if (SameGroupName(groups[i], groupsToDisable[j]))
+        for (j = 0; j < allowedCount; ++j) {
+            if (SameGroupName(groups[i], allowedGroups[j]))
                 break;
         }
-        if (j == disableCount) {
+        if (j < allowedCount) {
             ++kept;
             continue;
         }
@@ -140,7 +145,7 @@ static int BuildPolicy(
     }
 
     if (kept == 0) {
-        fputs("error: the configuration disables every default group\n", stderr);
+        fputs("error: none of the allowed groups are in the default list\n", stderr);
         goto fail;
     }
 
@@ -160,11 +165,29 @@ static int BuildPolicy(
         if (k < i)
             continue;
 
-        for (j = 0; j < disableCount; ++j) {
-            if (SameGroupName(groups[i], groupsToDisable[j]))
+        for (j = 0; j < allowedCount; ++j) {
+            if (SameGroupName(groups[i], allowedGroups[j]))
                 break;
         }
-        printf("%s  %ls\n", j == disableCount ? "keep   " : "disable", groups[i]);
+        printf("%s  %ls\n", j < allowedCount ? "allow  " : "disable", groups[i]);
+    }
+    for (size_t i = 0; i < allowedCount; ++i) {
+        size_t k;
+
+        for (k = 0; k < i; ++k) {
+            if (SameGroupName(allowedGroups[i], allowedGroups[k]))
+                break;
+        }
+        if (k < i)
+            continue;
+
+        for (j = 0; j < groupCount; ++j) {
+            if (SameGroupName(allowedGroups[i], groups[j]))
+                break;
+        }
+        if (j == groupCount) {
+            printf("absent   %ls (allowed, not in default list)\n", allowedGroups[i]);
+        }
     }
     return 1;
 
@@ -181,12 +204,12 @@ int main(void) {
     TLS_PARAMETERS policy;
     SCH_CREDENTIALS config = {0};
     size_t groupCount = 0;
-    size_t disableCount = 0;
+    size_t allowedCount = 0;
 
     PCWSTR const* groups = GetGroupsFromConfig(&groupCount);
-    PCWSTR const* groupsToDisable = GetGroupsToDisableFromConfig(&disableCount);
-    puts("Mock configuration only; 'keep' does not enforce a negotiated group.");
-    if (!BuildPolicy(groups, groupCount, groupsToDisable, disableCount,
+    PCWSTR const* allowedGroups = GetAllowedGroupsFromConfig(&allowedCount);
+    puts("Mock configuration only; Schannel uses a disable list, so verify the negotiated group post-handshake.");
+    if (!BuildPolicy(groups, groupCount, allowedGroups, allowedCount,
                      disabled, algorithmIds, &policy))
         return EXIT_FAILURE;
 
