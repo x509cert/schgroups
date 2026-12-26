@@ -253,11 +253,16 @@ int main(void) {
      *     ASC_REQ_EXTENDED_ERROR | ASC_REQ_REPLAY_DETECT | ASC_REQ_SEQUENCE_DETECT,
      *     0, &context, &output, &attributes, &expiry);
      *
-     * // On both success and failure, send any non-empty SECBUFFER_TOKEN or
-     * // SECBUFFER_ALERT output and free Schannel-allocated buffers with
-     * // FreeContextBuffer. On SEC_E_INCOMPLETE_MESSAGE, append more input and
-     * // retry. On SEC_I_CONTINUE_NEEDED, preserve SECBUFFER_EXTRA and continue
-     * // with &context.
+     * // Send each non-empty output SECBUFFER_TOKEN exactly once, even on
+     * // SEC_E_OK or failure. SECBUFFER_ALERT describes an alert; it may not
+     * // be a TLS record. Do not send it raw or repeat an alert in the token.
+     * // Free all Schannel-allocated output buffers with FreeContextBuffer.
+     * //
+     * // On SEC_E_INCOMPLETE_MESSAGE, append more input and retry.
+     * // On SEC_I_CONTINUE_NEEDED or SEC_E_OK, check for SECBUFFER_EXTRA.
+     * // If present, keep the last cbBuffer bytes of input. Before reading
+     * // more, pass them to AcceptSecurityContext with &context if continuing,
+     * // or to DecryptMessage on success only after the group check below passes.
      * //
      * // Only after SEC_E_OK, fail closed by verifying the negotiated key-
      * // establishment group before processing any application data:
