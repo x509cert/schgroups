@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -44,13 +45,11 @@
 #include <expected>
 #include <format>
 #include <functional>
-#include <iostream>
 #include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <ranges>
-#include <semaphore>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -195,44 +194,58 @@ struct Options {
 // ---------------------------------------------------------------------------------------------
 // Self-signed server cert (ephemeral persisted CNG key, deleted on exit)
 // ---------------------------------------------------------------------------------------------
-std::wstring g_tempKeyName;
-
-void DeleteTempKey() {
-    if (g_tempKeyName.empty()) return;
-    NCRYPT_PROV_HANDLE prov = 0;
+struct TempKey {
+    NCRYPT_PROV_HANDLE provider = 0;
     NCRYPT_KEY_HANDLE key = 0;
-    if (NCryptOpenStorageProvider(&prov, MS_KEY_STORAGE_PROVIDER, 0) == ERROR_SUCCESS) {
-        if (NCryptOpenKey(prov, &key, g_tempKeyName.c_str(), 0, 0) == ERROR_SUCCESS) NCryptDeleteKey(key, 0);
-        NCryptFreeObject(prov);
-    }
-    g_tempKeyName.clear();
-}
+    bool finalized = false;
 
-PCCERT_CONTEXT CreateSelfSigned(const std::wstring& cn, const std::wstring& keyAlg, std::string& err) {
+    TempKey() = default;
+    TempKey(const TempKey&) = delete;
+    TempKey& operator=(const TempKey&) = delete;
+    ~TempKey() {
+        // NCryptDeleteKey consumes the handle only on success.
+        if (finalized) {
+            if (auto st = NCryptDeleteKey(key, 0); st != ERROR_SUCCESS) {
+                NCryptFreeObject(key);
+                Log("NCryptDeleteKey: {}", Err(st));
+            }
+        } else if (key) {
+            NCryptFreeObject(key);
+        }
+        if (provider) NCryptFreeObject(provider);
+    }
+};
+
+PCCERT_CONTEXT CreateSelfSigned(const std::wstring& cn, const std::wstring& keyAlg, TempKey& temp, std::string& err) {
     const bool rsa = keyAlg == L"rsa", p384 = keyAlg == L"p384";
     if (!rsa && !p384 && keyAlg != L"p256") { err = "--key must be rsa, p256 or p384"; return nullptr; }
-    NCRYPT_PROV_HANDLE prov = 0;
-    NCRYPT_KEY_HANDLE key = 0;
-    if (auto st = NCryptOpenStorageProvider(&prov, MS_KEY_STORAGE_PROVIDER, 0); st != ERROR_SUCCESS) { err = Err(st); return nullptr; }
+    const auto fail = [&](std::string_view operation, long code) -> PCCERT_CONTEXT {
+        err = std::format("{}: {}", operation, Err(code));
+        return nullptr;
+    };
+    if (auto st = NCryptOpenStorageProvider(&temp.provider, MS_KEY_STORAGE_PROVIDER, 0); st != ERROR_SUCCESS)
+        return fail("NCryptOpenStorageProvider", st);
     std::wstring keyName = L"schgroups-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
     const wchar_t* alg = rsa ? NCRYPT_RSA_ALGORITHM : p384 ? NCRYPT_ECDSA_P384_ALGORITHM : NCRYPT_ECDSA_P256_ALGORITHM;
-    if (auto st = NCryptCreatePersistedKey(prov, &key, alg, keyName.c_str(), 0, 0); st != ERROR_SUCCESS) {
-        err = Err(st); NCryptFreeObject(prov); return nullptr;
-    }
+    if (auto st = NCryptCreatePersistedKey(temp.provider, &temp.key, alg, keyName.c_str(), 0, 0); st != ERROR_SUCCESS)
+        return fail("NCryptCreatePersistedKey", st);
     if (rsa) {
         DWORD bits = 3072;
-        NCryptSetProperty(key, NCRYPT_LENGTH_PROPERTY, reinterpret_cast<PBYTE>(&bits), sizeof(bits), 0);
+        if (auto st = NCryptSetProperty(temp.key, NCRYPT_LENGTH_PROPERTY, reinterpret_cast<PBYTE>(&bits), sizeof(bits), 0);
+            st != ERROR_SUCCESS)
+            return fail("NCryptSetProperty(RSA-3072)", st);
     }
-    if (auto st = NCryptFinalizeKey(key, 0); st != ERROR_SUCCESS) {
-        err = Err(st); NCryptFreeObject(key); NCryptFreeObject(prov); return nullptr;
-    }
-    g_tempKeyName = keyName;
+    if (auto st = NCryptFinalizeKey(temp.key, 0); st != ERROR_SUCCESS)
+        return fail("NCryptFinalizeKey", st);
+    temp.finalized = true;
 
     std::wstring x500 = L"CN=" + cn;
     DWORD cbName = 0;
-    CertStrToNameW(X509_ASN_ENCODING, x500.c_str(), CERT_X500_NAME_STR, nullptr, nullptr, &cbName, nullptr);
+    if (!CertStrToNameW(X509_ASN_ENCODING, x500.c_str(), CERT_X500_NAME_STR, nullptr, nullptr, &cbName, nullptr))
+        return fail("CertStrToNameW(subject size)", static_cast<long>(GetLastError()));
     std::vector<BYTE> name(cbName);
-    CertStrToNameW(X509_ASN_ENCODING, x500.c_str(), CERT_X500_NAME_STR, nullptr, name.data(), &cbName, nullptr);
+    if (!CertStrToNameW(X509_ASN_ENCODING, x500.c_str(), CERT_X500_NAME_STR, nullptr, name.data(), &cbName, nullptr))
+        return fail("CertStrToNameW(subject)", static_cast<long>(GetLastError()));
     CERT_NAME_BLOB subject{cbName, name.data()};
 
     std::wstring dns = cn;
@@ -240,17 +253,22 @@ PCCERT_CONTEXT CreateSelfSigned(const std::wstring& cn, const std::wstring& keyA
     alt.dwAltNameChoice = CERT_ALT_NAME_DNS_NAME;
     alt.pwszDNSName = dns.data();
     CERT_ALT_NAME_INFO altInfo{1, &alt};
+    using Encoded = std::unique_ptr<BYTE, decltype(&LocalFree)>;
     BYTE* sanEnc = nullptr; DWORD sanCb = 0;
-    CryptEncodeObjectEx(X509_ASN_ENCODING, X509_ALTERNATE_NAME, &altInfo, CRYPT_ENCODE_ALLOC_FLAG, nullptr, &sanEnc, &sanCb);
+    if (!CryptEncodeObjectEx(X509_ASN_ENCODING, X509_ALTERNATE_NAME, &altInfo, CRYPT_ENCODE_ALLOC_FLAG, nullptr, &sanEnc, &sanCb))
+        return fail("CryptEncodeObjectEx(SAN)", static_cast<long>(GetLastError()));
+    const Encoded san{sanEnc, LocalFree};
 
     LPSTR ekuOids[] = {const_cast<LPSTR>(szOID_PKIX_KP_SERVER_AUTH)};
     CERT_ENHKEY_USAGE eku{1, ekuOids};
     BYTE* ekuEnc = nullptr; DWORD ekuCb = 0;
-    CryptEncodeObjectEx(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, &eku, CRYPT_ENCODE_ALLOC_FLAG, nullptr, &ekuEnc, &ekuCb);
+    if (!CryptEncodeObjectEx(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, &eku, CRYPT_ENCODE_ALLOC_FLAG, nullptr, &ekuEnc, &ekuCb))
+        return fail("CryptEncodeObjectEx(EKU)", static_cast<long>(GetLastError()));
+    const Encoded usage{ekuEnc, LocalFree};
 
     CERT_EXTENSION ext[2] = {
-        {const_cast<LPSTR>(szOID_SUBJECT_ALT_NAME2), FALSE, {sanCb, sanEnc}},
-        {const_cast<LPSTR>(szOID_ENHANCED_KEY_USAGE), FALSE, {ekuCb, ekuEnc}},
+        {const_cast<LPSTR>(szOID_SUBJECT_ALT_NAME2), FALSE, {sanCb, san.get()}},
+        {const_cast<LPSTR>(szOID_ENHANCED_KEY_USAGE), FALSE, {ekuCb, usage.get()}},
     };
     CERT_EXTENSIONS exts{2, ext};
 
@@ -269,12 +287,8 @@ PCCERT_CONTEXT CreateSelfSigned(const std::wstring& cn, const std::wstring& keyA
     ft = {u.LowPart, u.HighPart};
     FileTimeToSystemTime(&ft, &end);
 
-    PCCERT_CONTEXT cert = CertCreateSelfSignCertificate(key, &subject, 0, &kpi, &sig, nullptr, &end, &exts);
-    if (!cert) err = Err(static_cast<long>(GetLastError()));
-    if (sanEnc) LocalFree(sanEnc);
-    if (ekuEnc) LocalFree(ekuEnc);
-    NCryptFreeObject(key);
-    NCryptFreeObject(prov);
+    PCCERT_CONTEXT cert = CertCreateSelfSignCertificate(temp.key, &subject, 0, &kpi, &sig, nullptr, &end, &exts);
+    if (!cert) return fail("CertCreateSelfSignCertificate", static_cast<long>(GetLastError()));
     return cert;
 }
 
@@ -368,12 +382,6 @@ struct Listener {
     std::vector<Socket>              sockets;    // one per bound address
     std::shared_ptr<const PortState> state;
     std::vector<std::jthread>        acceptors;  // declared last: stopped and joined before the sockets close
-};
-
-struct Server {
-    Options               opt;
-    PCCERT_CONTEXT        cert = nullptr;
-    std::vector<Listener> listeners;
 };
 
 std::string DisabledSummary(const std::vector<std::wstring>& d) {
@@ -859,6 +867,22 @@ public:
     }
 };
 
+struct Server {
+    const Options&        opt;
+    TempKey               tempKey;
+    std::unique_ptr<const CERT_CONTEXT, decltype(&CertFreeCertificateContext)> cert{nullptr, CertFreeCertificateContext};
+    ConnectionWorkers     workers;
+    std::vector<Listener> listeners;
+
+    ~Server() {
+        // Join even on partial startup, before releasing credentials, certificate and key.
+        for (auto& l : listeners)
+            for (auto& t : l.acceptors) t.request_stop();
+        for (auto& l : listeners) l.acceptors.clear();
+        workers.Drain();
+    }
+};
+
 void AcceptLoop(std::stop_token stop, SOCKET listener, std::shared_ptr<const PortState> port, ConnectionWorkers& workers) {
     Clock::time_point lastLimitLog{};
     while (!stop.stop_requested()) {
@@ -956,7 +980,7 @@ PortState ConfigurePort(const Server& srv, const PortCfg& cfg, const sg::OsGroup
     if (!st.policy.valid()) return st;
 
     const DWORD protocols = srv.opt.allowTls12 ? sg::kTls12PlusServer : sg::kTls13OnlyServer;
-    auto cred = sg::AcquireServerCredential(srv.cert, st.policy, protocols);
+    auto cred = sg::AcquireServerCredential(srv.cert.get(), st.policy, protocols);
     if (!cred) {
         st.warnings.push_back("AcquireCredentialsHandle: " + ErrShort(cred.error()));
         return st;
@@ -986,18 +1010,91 @@ void PrintSummary(std::span<const Listener> listeners, const sg::OsGroupList& de
     Log("{}", foot);
 }
 
-BOOL WINAPI CtrlHandler(DWORD) {
-    DeleteTempKey();
-    return FALSE;
+std::atomic<bool> g_shutdownRequested{false};
+std::atomic<bool> g_cleanupDone{false};
+
+void RequestShutdown() {
+    g_shutdownRequested.store(true);
+    g_shutdownRequested.notify_all();
 }
+
+BOOL WINAPI CtrlHandler(DWORD event) {
+    switch (event) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+            RequestShutdown();
+            return TRUE;
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            RequestShutdown();
+            // Windows can terminate the process as soon as this handler returns.
+            g_cleanupDone.wait(false);
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+// Use only the process stdin handle and thread-local storage: a driver need not honor
+// cancellation, and a reader left in ReadFile must not hold a CRT lock during exit.
+void ReadCommands() {
+    const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    if (!input || input == INVALID_HANDLE_VALUE) return;
+    char line[6];  // "quit\r" plus one byte to reject longer lines
+    size_t len = 0;
+    const auto quit = [&] {
+        std::string_view command(line, len);
+        if (command.ends_with('\r')) command.remove_suffix(1);
+        return command == "q" || command == "quit";
+    };
+    char buf[256];
+    while (!g_shutdownRequested.load()) {
+        DWORD n = 0;
+        if (!ReadFile(input, buf, sizeof(buf), &n, nullptr) || n == 0) {
+            if (quit()) RequestShutdown();
+            return;
+        }
+        for (char c : std::string_view(buf, n)) {
+            if (c == '\n' || c == '\x1a') {
+                if (quit()) { RequestShutdown(); return; }
+                if (c == '\x1a') return;
+                len = 0;
+            } else if (len < sizeof(line)) {
+                line[len++] = c;
+            }
+        }
+    }
+}
+
+void WaitForShutdown() {
+    std::jthread input(ReadCommands);
+    // EOF ends only the reader. A console event must still be able to stop the server.
+    g_shutdownRequested.wait(false);
+    // Retry if shutdown raced with the reader entering a blocking console or pipe read.
+    const auto deadline = Clock::now() + 250ms;
+    while (WaitForSingleObject(input.native_handle(), 25) == WAIT_TIMEOUT) {
+        if (Clock::now() >= deadline) {
+            input.detach();
+            Log("stdin read did not stop; continuing shutdown");
+            return;
+        }
+        if (!CancelSynchronousIo(input.native_handle()) && GetLastError() != ERROR_NOT_FOUND) {
+            const auto error = GetLastError();
+            input.detach();
+            Log("CancelSynchronousIo: {}", Err(static_cast<long>(error)));
+            return;
+        }
+    }
+}
+
+int RunServer(const Options& o);
 
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
-    ConnectionWorkers workers;
-    Server srv;
-    auto& o = srv.opt;
+    Options o;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring_view a = argv[i];
@@ -1061,34 +1158,49 @@ int wmain(int argc, wchar_t** argv) {
 
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { Log("WSAStartup failed"); return 1; }
-    SetConsoleCtrlHandler(CtrlHandler, TRUE);
+    int rc = 1;
+    if (!SetConsoleCtrlHandler(CtrlHandler, TRUE) && GetLastError() != ERROR_INVALID_HANDLE) {
+        Log("SetConsoleCtrlHandler: {}", Err(static_cast<long>(GetLastError())));
+    } else {
+        try {
+            rc = RunServer(o);
+        } catch (const std::exception& e) {
+            Log("server error: {}", e.what());
+        }
+    }
+    WSACleanup();
+    g_cleanupDone.store(true);
+    g_cleanupDone.notify_all();
+    return rc;
+}
 
-    auto bail = [&](int rc) {
-        srv.listeners.clear();
-        if (srv.cert) CertFreeCertificateContext(srv.cert);
-        DeleteTempKey();
-        WSACleanup();
-        return rc;
-    };
+namespace {
 
+int RunServer(const Options& o) {
+    Server srv{o};
     const auto endpoints = ResolveBind(o.bind);
-    if (!endpoints) { Log("error: {}", endpoints.error()); return bail(2); }
+    if (!endpoints) { Log("error: {}", endpoints.error()); return 2; }
 
+    // The PowerShell lookup can outlast the console-close grace period.
+    const auto os = sg::GetOsDefaultGroups();
+    if (g_shutdownRequested.load()) return 0;
     std::string err;
-    srv.cert = o.thumbprint.empty() ? CreateSelfSigned(o.cn, o.keyAlg, err) : LoadCertByThumbprint(o.thumbprint, o.machineStore, err);
-    if (!srv.cert) { Log("certificate: {}", err); return bail(1); }
+    srv.cert.reset(o.thumbprint.empty() ? CreateSelfSigned(o.cn, o.keyAlg, srv.tempKey, err)
+                                        : LoadCertByThumbprint(o.thumbprint, o.machineStore, err));
+    if (!srv.cert) { Log("certificate: {}", err); return 1; }
+    if (g_shutdownRequested.load()) return 0;
     const std::string certDesc = o.thumbprint.empty()
         ? "self-signed " + std::string(o.keyAlg == L"rsa" ? "RSA-3072" : o.keyAlg == L"p384" ? "ECDSA P-384" : "ECDSA P-256") + " CN=" + U8(o.cn)
         : "cert " + U8(o.thumbprint);
 
-    const auto os = sg::GetOsDefaultGroups();
     const sg::OsGroupList def = os.value_or(sg::OsGroupList{});
     Log("{} | {} | bind {} | groups from {}", certDesc, o.allowTls12 ? "TLS 1.2/1.3" : "TLS 1.3 only", U8(o.bind),
         os ? U8(os->source) : "nowhere: " + U8(os.error()));
     const bool anyChange = std::ranges::any_of(o.ports, [](const PortCfg& p) { return !p.disable.empty() || !p.enable.empty(); });
-    if (def.groups.empty() && anyChange) { Log("error: no OS default list to work from"); return bail(1); }
+    if (def.groups.empty() && anyChange) { Log("error: no OS default list to work from"); return 1; }
 
     for (const auto& pc : o.ports) {
+        if (g_shutdownRequested.load()) return 0;
         auto& l = srv.listeners.emplace_back();
         l.port = pc.port;
         l.state = std::make_shared<const PortState>(ConfigurePort(srv, pc, def));
@@ -1096,37 +1208,30 @@ int wmain(int argc, wchar_t** argv) {
     PrintSummary(srv.listeners, def);
     if (!std::ranges::all_of(srv.listeners, [](const Listener& l) { return l.state->ok; })) {
         Log("error: a port could not be configured (see ! above)");
-        return bail(1);
+        return 1;
     }
 
     for (auto& l : srv.listeners) {
+        if (g_shutdownRequested.load()) return 0;
         for (const auto& ep : *endpoints) {
             auto s = Listen(ep, l.port);
             if (s) { l.sockets.push_back(std::move(*s)); continue; }
             // With the two loopback addresses, a machine without IPv4 or IPv6 may bind only one.
             const bool familyMissing = s.error() == WSAEAFNOSUPPORT || s.error() == WSAEADDRNOTAVAIL;
-            if (!(familyMissing && endpoints->size() > 1)) { Log("listen on {}: {}", l.port, Err(s.error())); return bail(1); }
+            if (!(familyMissing && endpoints->size() > 1)) { Log("listen on {}: {}", l.port, Err(s.error())); return 1; }
         }
-        if (l.sockets.empty()) { Log("listen on {}: no usable address", l.port); return bail(1); }
+        if (l.sockets.empty()) { Log("listen on {}: no usable address", l.port); return 1; }
     }
 
-    for (auto& l : srv.listeners)
-        for (const auto& s : l.sockets) l.acceptors.emplace_back(AcceptLoop, s.get(), l.state, std::ref(workers));
+    for (auto& l : srv.listeners) {
+        if (g_shutdownRequested.load()) return 0;
+        for (const auto& s : l.sockets) l.acceptors.emplace_back(AcceptLoop, s.get(), l.state, std::ref(srv.workers));
+    }
     std::string portsList;
     for (const auto& l : srv.listeners) portsList += (portsList.empty() ? "" : ", ") + std::to_string(l.port);
     Log("ready on {} -- q + Enter to quit\n", portsList);
-
-    std::string line;
-    while (std::getline(std::cin, line))
-        if (line == "q" || line == "quit") break;
-    if (!std::cin) {  // no console input: run until killed
-        std::binary_semaphore forever{0};
-        forever.acquire();
-    }
-
-    for (auto& l : srv.listeners)
-        for (auto& t : l.acceptors) t.request_stop();
-    for (auto& l : srv.listeners) l.acceptors.clear();  // joins
-    workers.Drain();
-    return bail(0);
+    WaitForShutdown();
+    return 0;
 }
+
+}  // namespace
