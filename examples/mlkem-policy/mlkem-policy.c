@@ -72,10 +72,7 @@ static int FindGroup(
             fprintf(stderr, "error: CompareStringOrdinal failed (Windows error %lu)\n", error);
             return 0;
         }
-        if (result == CSTR_EQUAL) {
-            *found = 1;
-            break;
-        }
+        if (result == CSTR_EQUAL) { *found = 1; break; }
     }
     return 1;
 }
@@ -122,31 +119,22 @@ static int BuildPolicy(
         int duplicate = 0;
         int allowed = 0;
 
-        if (!FindGroup(groups[i], groups, i, &duplicate))
-            goto fail;
-        if (duplicate)
-            continue;
+        if (!FindGroup(groups[i], groups, i, &duplicate)) goto fail;
+        if (duplicate) continue;
 
-        if (!FindGroup(groups[i], allowedGroups, allowedCount, &allowed))
-            goto fail;
-        if (allowed) {
-            ++kept;
-            continue;
-        }
+        if (!FindGroup(groups[i], allowedGroups, allowedCount, &allowed)) goto fail;
+        if (allowed) { ++kept; continue; }
 
         if (disabledCount == SCH_CRED_MAX_SUPPORTED_CRYPTO_SETTINGS) {
-            fputs("error: too many groups to disable in one Schannel policy\n", stderr);
-            goto fail;
+            fputs("error: too many groups to disable in one Schannel policy\n", stderr); goto fail;
         }
         const size_t length = wcsnlen_s(groups[i], _countof(algorithmIds[disabledCount]));
         if (length == _countof(algorithmIds[disabledCount])) {
-            fprintf(stderr, "error: Schannel identifier for '%ls' is too long\n", groups[i]);
-            goto fail;
+            fprintf(stderr, "error: Schannel identifier for '%ls' is too long\n", groups[i]); goto fail;
         }
         if (wcscpy_s(algorithmIds[disabledCount], _countof(algorithmIds[disabledCount]),
                      groups[i]) != 0) {
-            fprintf(stderr, "error: could not copy the Schannel identifier for '%ls'\n", groups[i]);
-            goto fail;
+            fprintf(stderr, "error: could not copy the Schannel identifier for '%ls'\n", groups[i]); goto fail;
         }
 
         const size_t bytes = length * sizeof(WCHAR);
@@ -158,8 +146,7 @@ static int BuildPolicy(
     }
 
     if (kept == 0) {
-        fputs("error: none of the allowed groups are in the default list\n", stderr);
-        goto fail;
+        fputs("error: none of the allowed groups are in the default list\n", stderr); goto fail;
     }
 
     policy->grbitDisabledProtocols =
@@ -172,26 +159,20 @@ static int BuildPolicy(
         int duplicate = 0;
         int allowed = 0;
 
-        if (!FindGroup(groups[i], groups, i, &duplicate))
-            goto fail;
-        if (duplicate)
-            continue;
+        if (!FindGroup(groups[i], groups, i, &duplicate)) goto fail;
+        if (duplicate) continue;
 
-        if (!FindGroup(groups[i], allowedGroups, allowedCount, &allowed))
-            goto fail;
+        if (!FindGroup(groups[i], allowedGroups, allowedCount, &allowed)) goto fail;
         printf("%s  %ls\n", allowed ? "allow  " : "disable", groups[i]);
     }
     for (size_t i = 0; i < allowedCount; ++i) {
         int duplicate = 0;
         int present = 0;
 
-        if (!FindGroup(allowedGroups[i], allowedGroups, i, &duplicate))
-            goto fail;
-        if (duplicate)
-            continue;
+        if (!FindGroup(allowedGroups[i], allowedGroups, i, &duplicate)) goto fail;
+        if (duplicate) continue;
 
-        if (!FindGroup(allowedGroups[i], groups, groupCount, &present))
-            goto fail;
+        if (!FindGroup(allowedGroups[i], groups, groupCount, &present)) goto fail;
         if (!present) {
             printf("absent   %ls (allowed, not in default list)\n", allowedGroups[i]);
         }
